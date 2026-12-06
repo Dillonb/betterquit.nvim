@@ -1,60 +1,80 @@
-local betterquit = {}
+local M = {}
 
-local function buffer_count()
-  local bufs = vim.api.nvim_list_bufs()
-  local count = 0
+-- A "real" buffer: a normal, listed buffer that is named or has unsaved text.
+local function is_real(buf)
+  return vim.bo[buf].buflisted
+    and vim.bo[buf].buftype == ''
+    and (vim.api.nvim_buf_get_name(buf) ~= '' or vim.bo[buf].modified)
+end
 
-  for _, buf in ipairs(bufs) do
-    local bufname = vim.api.nvim_buf_get_name(buf)
-    local listed = vim.api.nvim_buf_get_option(buf, 'buflisted')
-    local buftype = vim.api.nvim_buf_get_option(buf, 'buftype')
+local function real_buffers()
+  return vim.tbl_filter(is_real, vim.api.nvim_list_bufs())
+end
 
-    local buf_is_file = vim.api.nvim_buf_is_loaded(buf)
-      and (bufname ~= '')
-      and (listed)
-      and (buftype ~= 'terminal')
-      and (buftype ~= 'quickfix')
+local function echo_error(msg)
+  vim.api.nvim_echo({ { msg, 'ErrorMsg' } }, true, {})
+end
 
-    if buf_is_file then
-      count = count + 1
+local function run(cmd)
+  local ok, err = pcall(vim.cmd, cmd)
+  if not ok then
+    echo_error(tostring(err):match('E%d+:.*') or tostring(err))
+  end
+  return ok
+end
+
+-- Most recently used real buffer other than `buf`, preferring the alternate buffer.
+local function replacement_for(buf)
+  local alt = vim.fn.bufnr('#')
+  if alt > 0 and alt ~= buf and is_real(alt) then
+    return alt
+  end
+  local best, best_used = nil, -1
+  for _, info in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
+    if info.bufnr ~= buf and is_real(info.bufnr) and info.lastused > best_used then
+      best, best_used = info.bufnr, info.lastused
     end
   end
-  return count
+  return best
 end
 
-local function close_buffer_or_quit(opts)
-  local default_opts = { bang = false }
-  opts = opts or default_opts
-  num_buffers = buffer_count()
-
-  if opts.bang then -- Close everything without saving, just like :q! should
-    vim.cmd.quit { bang = opts.bang, mods = { silent = true } }
-  elseif num_buffers <= 1 then -- This is the last buffer.
-    -- default quit behavior, close all buffers. This is to catch sidebar/quickfix/other plugin buffers
-    -- Will warn if there are unsaved changes in the last buffer
-    vim.cmd.quitall()
-  else -- just close this buffer
-    vim.cmd [[
-      BufferClose
-    ]]
+function M.close_buffer_or_quit(bang)
+  if bang then
+    return run('quit!')
   end
+
+  local buf = vim.api.nvim_get_current_buf()
+  if not is_real(buf) then
+    return run('quit')
+  end
+
+  local replacement = replacement_for(buf)
+  if not replacement then
+    return run('quitall')
+  end
+
+  if vim.bo[buf].modified then
+    return echo_error('E37: No write since last change (add ! to override)')
+  end
+
+  -- Swap the buffer out of every window showing it so the window layout is preserved.
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    vim.api.nvim_win_set_buf(win, replacement)
+  end
+  return run('bdelete ' .. buf)
 end
 
-function betterquit.setup(options)
-  local command_opts = { force = true, bang = true }
+function M.setup(_)
+  vim.api.nvim_create_user_command('CloseBufferOrQuit', function(opts)
+    M.close_buffer_or_quit(opts.bang)
+  end, { bang = true, force = true })
 
-  vim.api.nvim_create_user_command("CloseBufferOrQuit", function(opts)
-    close_buffer_or_quit { bang = opts.bang }
-  end, command_opts)
-
-  vim.cmd [[
-    function! s:in_ex_command(command)
-      return (getcmdtype() == ':' && getcmdline() ==# a:command)
-    endfunction
-
-    cnoreabbrev <expr> q <SID>in_ex_command('q') ? 'CloseBufferOrQuit' : 'q'
-  ]]
-
+  vim.keymap.set('ca', 'q', function()
+    if vim.fn.getcmdtype() == ':' and vim.fn.getcmdline() == 'q' then
+      return 'CloseBufferOrQuit'
+    end
+    return 'q'
+  end, { expr = true })
 end
 
-return betterquit
+return M
