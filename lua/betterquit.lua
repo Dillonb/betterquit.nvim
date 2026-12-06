@@ -57,9 +57,14 @@ function M.close_buffer_or_quit(bang)
     return echo_error('E37: No write since last change (add ! to override)')
   end
 
-  -- Swap the buffer out of every window showing it so the window layout is preserved.
+  -- Close tabs that only show this buffer; elsewhere swap it out to preserve the window layout.
   for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-    vim.api.nvim_win_set_buf(win, replacement)
+    local tab = vim.api.nvim_win_get_tabpage(win)
+    if #vim.api.nvim_list_tabpages() > 1 and #vim.api.nvim_tabpage_list_wins(tab) == 1 then
+      vim.api.nvim_win_close(win, false)
+    else
+      vim.api.nvim_win_set_buf(win, replacement)
+    end
   end
   return run('bdelete ' .. buf)
 end
@@ -69,12 +74,25 @@ function M.setup(_)
     M.close_buffer_or_quit(opts.bang)
   end, { bang = true, force = true })
 
-  vim.keymap.set('ca', 'q', function()
-    if vim.fn.getcmdtype() == ':' and vim.fn.getcmdline() == 'q' then
-      return 'CloseBufferOrQuit'
-    end
-    return 'q'
-  end, { expr = true })
+  -- Intercept a typed :q / :q! on leaving the cmdline. Unlike a cabbrev, this still works when
+  -- another plugin (e.g. nvim-cmp) maps <CR> in cmdline mode.
+  vim.api.nvim_create_autocmd('CmdlineLeave', {
+    group = vim.api.nvim_create_augroup('betterquit', { clear = true }),
+    callback = function()
+      if vim.v.event.abort or vim.fn.getcmdtype() ~= ':' then
+        return
+      end
+      local line = vim.fn.getcmdline()
+      if line ~= 'q' and line ~= 'q!' then
+        return
+      end
+      vim.cmd('let v:event.abort = v:true')
+      vim.fn.histadd(':', line)
+      vim.schedule(function()
+        M.close_buffer_or_quit(line == 'q!')
+      end)
+    end,
+  })
 end
 
 return M
